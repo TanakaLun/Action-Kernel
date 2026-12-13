@@ -132,6 +132,7 @@ jobs:
             echo 'CONFIG_FS_POSIX_ACL=y'
             echo 'CONFIG_BTRFS_FS=m'
             echo 'CONFIG_BTRFS_FS_POSIX_ACL=y'
+            echo 'CONFIG_CRYPTO_XXHASH=m'
           } >> arch/arm64/configs/gki_defconfig
           sed -i 's/check_defconfig//' build.config.gki
 
@@ -225,7 +226,9 @@ jobs:
                       continue
                   visit(dependency)
               order.append(name)
+          visit("xxhash_generic")
           visit("btrfs")
+          print("Packaged modules: " + ", ".join(order))
 
           for name in order:
               shutil.copy2(module_root / paths[name], modules_dir / f"{name}.ko")
