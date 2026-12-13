@@ -1,0 +1,264 @@
+name: OnePlus Ace2 Btrfs LKM Build
+run-name: Build Btrfs LKMs for Mortis
+
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Kernel source manifest owner
+        required: true
+        type: choice
+        options:
+          - OnePlusOSS
+          - Xiaomichael
+        default: OnePlusOSS
+
+jobs:
+  build-and-send:
+    name: Build and send Btrfs modules
+    runs-on: ubuntu-latest
+    env:
+      ANDROID_VERSION: android12
+      KERNEL_VERSION: '5.10'
+
+    steps:
+      - name: Checkout Action-Kernel
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential libncurses-dev libssl-dev bc flex bison libelf-dev \
+            ccache python3 git curl zlib1g-dev libxml2-utils rsync unzip gawk \
+            cpio lz4 lzop pahole dwarves coreutils procps kmod
+
+      - name: Configure build cache
+        run: |
+          echo "CCACHE_DIR=$HOME/.ccache_ace2_btrfs" >> "$GITHUB_ENV"
+          mkdir -p "$HOME/.ccache_ace2_btrfs"
+          ccache -M 8G
+
+      - name: Sync OnePlus Ace2 kernel source
+        run: |
+          git config --global user.email "bot@kernelsu.org"
+          git config --global user.name "KernelSUBot"
+          curl -s https://storage.googleapis.com/git-repo-downloads/repo -o repo
+          chmod +x repo
+          sudo mv repo /usr/local/bin/repo
+          mkdir kernel_workspace
+          cd kernel_workspace
+          repo init -u "https://github.com/${{ inputs.source }}/kernel_manifest.git" \
+            -b oneplus/sm8475 -m oneplus_ace2_b.xml --repo-rev=stable \
+            --depth=1 --no-clone-bundle --no-tags
+          repo sync -c -j"$(nproc --all)" --no-tags --no-clone-bundle --force-sync
+
+      - name: Apply Mortis default kernel patches
+        run: |
+          set -euo pipefail
+          COMMON="$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/common"
+          PLATFORM="$GITHUB_WORKSPACE/kernel_workspace/kernel_platform"
+          cd "$COMMON"
+          sed -i 's/^\(\t\)struct sysv_sem\b.*sysvsem;/\1\/\/ struct sysv_sem\t\t\tsysvsem;/' include/linux/sched.h
+          sed -i 's/^\(\t\)struct sysv_shm\b.*sysvshm;/\1\/\/ struct sysv_shm\t\t\tsysvshm;/' include/linux/sched.h
+          sed -i '/^\tconst struct sched_class\t\*sched_class;/a \\n#ifndef __GENKSYMS__\n\tstruct sysv_sem\t\t\tsysvsem;\n\tstruct sysv_shm\t\t\tsysvshm;\n#endif\n' include/linux/sched.h
+          sed -i 's/^\tunsigned long mq_bytes;\t\/\* How many bytes can be allocated to mqueue? \*\//\t\/\/unsigned long mq_bytes;\t\/* How many bytes can be allocated to mqueue? *\//' include/linux/sched/user.h
+          sed -i '/struct ratelimit_state ratelimit;/,/ANDROID_OEM_DATA_ARRAY(1, 2);/{/^\tANDROID_KABI_RESERVE(1);/{N;N;s/^\tANDROID_KABI_RESERVE(1);\n\tANDROID_KABI_RESERVE(2);\n\tANDROID_OEM_DATA_ARRAY(1, 2);/#if defined(CONFIG_POSIX_MQUEUE)\n\tANDROID_KABI_USE(1, unsigned long mq_bytes);\n\tANDROID_KABI_RESERVE(2);\n\tANDROID_OEM_DATA_ARRAY(1, 2);\n#else\n\tANDROID_KABI_RESERVE(1);\n\tANDROID_KABI_RESERVE(2);\n\tANDROID_OEM_DATA_ARRAY(1, 2);\n#endif/}}' include/linux/sched/user.h
+          patch -p1 --forward < "$GITHUB_WORKSPACE/Patches/ghost-task-for-midas.patch" || true
+          grep -q '#ifndef __GENKSYMS__' include/linux/sched.h
+          grep -q 'ANDROID_KABI_USE(1, unsigned long mq_bytes)' include/linux/sched/user.h
+          grep -q 'ghost_task' kernel/pid.c
+          cd "$GITHUB_WORKSPACE"
+          cp Patches/fuse-bpf-backport.patch ./fuse-bpf-backport.patch
+          bash Tools/apply_fuse_bpf.sh "$COMMON"
+          cd "$COMMON"
+          patch -p1 --forward < "$GITHUB_WORKSPACE/Patches/usb-gadget-hid-binterval.patch"
+          patch -p1 --forward < "$GITHUB_WORKSPACE/Patches/0004-f_hid-move-list-inits.patch"
+          patch -p1 --forward < "$GITHUB_WORKSPACE/Patches/0005-f_hid-dont-cdev-init.patch"
+          patch -p1 --forward < "$GITHUB_WORKSPACE/Patches/configfs-setup-gi.patch"
+
+      - name: Configure Mortis Btrfs modules
+        run: |
+          cd kernel_workspace/kernel_platform/common
+          sed -i 's/^CONFIG_LTO=n/CONFIG_LTO=y/' arch/arm64/configs/gki_defconfig
+          sed -i 's/^CONFIG_LTO_CLANG_FULL=y/CONFIG_LTO_CLANG_THIN=y/' arch/arm64/configs/gki_defconfig
+          sed -i 's/^CONFIG_LTO_CLANG_NONE=y/CONFIG_LTO_CLANG_THIN=y/' arch/arm64/configs/gki_defconfig
+          grep -q '^CONFIG_LTO_CLANG_THIN=y' arch/arm64/configs/gki_defconfig || echo 'CONFIG_LTO_CLANG_THIN=y' >> arch/arm64/configs/gki_defconfig
+          echo 'CONFIG_HEADERS_INSTALL=n' >> arch/arm64/configs/gki_defconfig
+          echo 'CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y' >> arch/arm64/configs/gki_defconfig
+          sed -i 's/-4k//g' arch/arm64/configs/gki_defconfig
+          {
+            echo 'CONFIG_TMPFS_XATTR=y'
+            echo 'CONFIG_TMPFS_POSIX_ACL=y'
+            echo 'CONFIG_BPF=y'
+            echo 'CONFIG_FUSE_BPF=y'
+            echo 'CONFIG_USB_CONFIGFS_F_HID=y'
+            echo 'CONFIG_BPF_STREAM_PARSER=y'
+            echo 'CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y'
+            echo 'CONFIG_NETFILTER_XT_SET=y'
+            echo 'CONFIG_IP_SET=y'
+            echo 'CONFIG_IP_SET_MAX=65534'
+            echo 'CONFIG_IP_SET_BITMAP_IP=y'
+            echo 'CONFIG_IP_SET_BITMAP_IPMAC=y'
+            echo 'CONFIG_IP_SET_BITMAP_PORT=y'
+            echo 'CONFIG_IP_SET_HASH_IP=y'
+            echo 'CONFIG_IP_SET_HASH_IPMARK=y'
+            echo 'CONFIG_IP_SET_HASH_IPPORT=y'
+            echo 'CONFIG_IP_SET_HASH_IPPORTIP=y'
+            echo 'CONFIG_IP_SET_HASH_IPPORTNET=y'
+            echo 'CONFIG_IP_SET_HASH_IPMAC=y'
+            echo 'CONFIG_IP_SET_HASH_MAC=y'
+            echo 'CONFIG_IP_SET_HASH_NETPORTNET=y'
+            echo 'CONFIG_IP_SET_HASH_NET=y'
+            echo 'CONFIG_IP_SET_HASH_NETNET=y'
+            echo 'CONFIG_IP_SET_HASH_NETPORT=y'
+            echo 'CONFIG_IP_SET_HASH_NETIFACE=y'
+            echo 'CONFIG_IP_SET_LIST_SET=y'
+            echo 'CONFIG_IP6_NF_NAT=y'
+            echo 'CONFIG_IP6_NF_TARGET_MASQUERADE=y'
+            echo 'CONFIG_SYSVIPC=y'
+            echo 'CONFIG_POSIX_MQUEUE=y'
+            echo 'CONFIG_IPC_NS=y'
+            echo 'CONFIG_PID_NS=y'
+            echo 'CONFIG_USER_NS=y'
+            echo 'CONFIG_NAMESPACES=y'
+            echo 'CONFIG_DEVTMPFS=y'
+            echo 'CONFIG_CGROUP_NS=y'
+            echo 'CONFIG_FS_POSIX_ACL=y'
+            echo 'CONFIG_BTRFS_FS=m'
+            echo 'CONFIG_BTRFS_FS_POSIX_ACL=y'
+          } >> arch/arm64/configs/gki_defconfig
+          sed -i 's/check_defconfig//' build.config.gki
+
+      - name: Build Mortis kernel and modules
+        run: |
+          export PATH="$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/prebuilts-master/clang/host/linux-x86/clang-r416183b/bin:$PATH"
+          export PATH="/usr/lib/ccache:$PATH"
+          cd kernel_workspace/kernel_platform
+          sed -i 's/ -dirty//g' common/scripts/setlocalversion msm-kernel/scripts/setlocalversion external/dtc/scripts/setlocalversion
+          sed -i '$s/echo "$res"/echo "-android12-9$res"/' common/scripts/setlocalversion msm-kernel/scripts/setlocalversion external/dtc/scripts/setlocalversion
+          sed -i '/#ifdef OPLUS_FEATURE_BUILD/,/#endif OPLUS_FEATURE_BUILD/ { s/local oki_infix=o/local oki_infix=Mortis/ }' common/scripts/setlocalversion
+          cd common
+          make -j"$(nproc --all)" LLVM_IAS=1 LLVM=1 ARCH=arm64 \
+            CROSS_COMPILE=aarch64-linux-gnu- CC="ccache clang" \
+            RUSTC=../../prebuilts/rust/linux-x86/1.73.0b/bin/rustc \
+            PAHOLE=../../prebuilts/kernel-build-tools/linux-x86/bin/pahole \
+            LD=ld.lld HOSTLD=ld.lld O=out gki_defconfig
+          make -j"$(nproc --all)" LLVM_IAS=1 LLVM=1 ARCH=arm64 \
+            CROSS_COMPILE=aarch64-linux-gnu- CC="ccache clang" \
+            RUSTC=../../prebuilts/rust/linux-x86/1.73.0b/bin/rustc \
+            PAHOLE=../../prebuilts/kernel-build-tools/linux-x86/bin/pahole \
+            LD=ld.lld HOSTLD=ld.lld O=out olddefconfig
+          grep -q '^CONFIG_BTRFS_FS=m$' out/.config
+          make -j"$(nproc --all)" LLVM_IAS=1 LLVM=1 ARCH=arm64 \
+            CROSS_COMPILE=aarch64-linux-gnu- CC="ccache clang" \
+            RUSTC=../../prebuilts/rust/linux-x86/1.73.0b/bin/rustc \
+            PAHOLE=../../prebuilts/kernel-build-tools/linux-x86/bin/pahole \
+            LD=ld.lld HOSTLD=ld.lld O=out all modules
+          ccache -s
+
+      - name: Package Btrfs dependency closure
+        run: |
+          set -euo pipefail
+          COMMON="$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/common"
+          OUT="$COMMON/out"
+          STAGE="$OUT/btrfs-stage"
+          RELEASE="$(cat "$OUT/include/config/kernel.release")"
+          export PATH="$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/prebuilts-master/clang/host/linux-x86/clang-r416183b/bin:$PATH"
+          cd "$COMMON"
+          make -j"$(nproc --all)" LLVM_IAS=1 LLVM=1 ARCH=arm64 \
+            CROSS_COMPILE=aarch64-linux-gnu- CC="ccache clang" \
+            LD=ld.lld HOSTLD=ld.lld O="$OUT" \
+            INSTALL_MOD_PATH="$STAGE" modules_install
+          depmod -b "$STAGE" "$RELEASE"
+          python3 - "$STAGE" "$RELEASE" "$OUT/.config" <<'PY'
+          import json, os, pathlib, shutil, sys
+
+          stage = pathlib.Path(sys.argv[1])
+          release = sys.argv[2]
+          config = pathlib.Path(sys.argv[3])
+          module_root = stage / "lib/modules" / release
+          package = pathlib.Path("btrfs-lkm")
+          modules_dir = package / "modules"
+          modules_dir.mkdir(parents=True, exist_ok=True)
+          dep_file = module_root / "modules.dep"
+          paths, dependencies, soft_dependencies = {}, {}, {}
+          for line in dep_file.read_text().splitlines():
+              module_path, _, dep_paths = line.partition(":")
+              name = pathlib.Path(module_path).name.removesuffix(".ko")
+              paths[name] = module_path
+              dependencies[name] = [pathlib.Path(dep).name.removesuffix(".ko")
+                                    for dep in dep_paths.split()]
+
+          softdep_file = module_root / "modules.softdep"
+          if softdep_file.exists():
+              for line in softdep_file.read_text().splitlines():
+                  fields = line.split()
+                  if len(fields) < 3 or fields[0] != "softdep":
+                      continue
+                  owner = fields[1].replace("-", "_")
+                  current = None
+                  for field in fields[2:]:
+                      if field in ("pre:", "post:"):
+                          current = field
+                      elif current:
+                          soft_dependencies.setdefault(owner, []).append(field.replace("-", "_"))
+
+          if "btrfs" not in paths:
+              raise SystemExit("modules_install did not produce btrfs.ko")
+
+          order, seen = [], set()
+          def visit(name):
+              if name in seen:
+                  return
+              if name not in paths:
+                  raise SystemExit(f"required module missing from modules.dep: {name}")
+              seen.add(name)
+              for dependency in dependencies[name] + soft_dependencies.get(name, []):
+                  if dependency not in paths:
+                      continue
+                  visit(dependency)
+              order.append(name)
+          visit("btrfs")
+
+          for name in order:
+              shutil.copy2(module_root / paths[name], modules_dir / f"{name}.ko")
+          shutil.copy2(config, package / "kernel_config.txt")
+          (package / "kernel.release").write_text(release + "\n")
+          (package / "modules.load").write_text("\n".join(order) + "\n")
+          (package / "modules.dep").write_text("\n".join(
+              f"{name}.ko: " + " ".join(f"{dep}.ko" for dep in
+                  dependencies[name] + [dep for dep in soft_dependencies.get(name, []) if dep in paths])
+              for name in order) + "\n")
+          (package / "install.sh").write_text("#!/system/bin/sh\n"
+              "set -eu\n"
+              "DIR=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\n"
+              "for module in $(cat \"$DIR/modules.load\"); do\n"
+              "  insmod \"$DIR/modules/$module.ko\"\n"
+              "done\n"
+              "echo 'Btrfs modules loaded'\n")
+          os.chmod(package / "install.sh", 0o755)
+          PY
+          tar -czf btrfs-lkm.tar.gz btrfs-lkm
+          sha256sum btrfs-lkm.tar.gz > btrfs-lkm.tar.gz.sha256
+
+      - name: Send package to Telegram
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHATID }}
+          MESSAGE_THREAD_ID: ${{ secrets.MESSAGE_THREAD_ID }}
+        run: |
+          set -euo pipefail
+          test -n "$BOT_TOKEN" || { echo "BOT_TOKEN secret is missing"; exit 1; }
+          test -n "$CHAT_ID" || { echo "CHATID secret is missing"; exit 1; }
+          RELEASE="$(cat btrfs-lkm/kernel.release)"
+          CAPTION="$(printf 'OnePlus Ace 2 Mortis Btrfs LKM set\nKernel: %s\nSHA256: %s' \
+            "$RELEASE" "$(cut -d ' ' -f1 btrfs-lkm.tar.gz.sha256)")"
+          ARGS=(--fail-with-body -F "chat_id=$CHAT_ID" \
+            -F "caption=$CAPTION" -F "document=@btrfs-lkm.tar.gz")
+          if [ -n "${MESSAGE_THREAD_ID:-}" ]; then
+            ARGS+=(-F "message_thread_id=$MESSAGE_THREAD_ID")
+          fi
+          RESPONSE="$(curl -sS --fail-with-body "https://api.telegram.org/bot${BOT_TOKEN}/sendDocument" "${ARGS[@]}")"
+          printf '%s\n' "$RESPONSE"
+          printf '%s' "$RESPONSE" | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("ok") else 1)'
