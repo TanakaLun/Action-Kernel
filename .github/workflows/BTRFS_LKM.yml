@@ -176,6 +176,7 @@ jobs:
             LD=ld.lld HOSTLD=ld.lld O="$OUT" \
             INSTALL_MOD_PATH="$STAGE" modules_install
           depmod -b "$STAGE" "$RELEASE"
+          cd "$GITHUB_WORKSPACE"
           python3 - "$STAGE" "$RELEASE" "$OUT/.config" <<'PY'
           import json, os, pathlib, shutil, sys
 
