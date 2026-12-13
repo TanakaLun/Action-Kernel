@@ -53,7 +53,7 @@ jobs:
           sudo mv repo /usr/local/bin/repo
           mkdir kernel_workspace
           cd kernel_workspace
-          repo init -u "https://github.com/${{ inputs.source }}/kernel_manifest.git" \
+          repo init -u "https://github.com/${{ inputs.source || 'OnePlusOSS' }}/kernel_manifest.git" \
             -b oneplus/sm8475 -m oneplus_ace2_b.xml --repo-rev=stable \
             --depth=1 --no-clone-bundle --no-tags
           repo sync -c -j"$(nproc --all)" --no-tags --no-clone-bundle --force-sync
