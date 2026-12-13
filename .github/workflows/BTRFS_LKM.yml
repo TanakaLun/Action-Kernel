@@ -2,6 +2,11 @@ name: OnePlus Ace2 Btrfs LKM Build
 run-name: Build Btrfs LKMs for Mortis
 
 on:
+  push:
+    paths:
+      - .github/workflows/BTRFS_LKM.yml
+      - Patches/**
+      - Tools/apply_fuse_bpf.sh
   workflow_dispatch:
     inputs:
       source:
